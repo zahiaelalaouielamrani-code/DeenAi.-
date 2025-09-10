@@ -1,0 +1,345 @@
+# DeenAi — repository skeleton
+
+This document contains a complete public repository scaffold for **DeenAi**: an AI assistant designed to help strengthen Islamic faith by answering questions with careful, sourced, and responsible responses. The scaffold includes code, configuration, tests, CI, and clear indication of using an open-source GPT-style model (referred to below as **gpt-oss**). Use this as a starting point for a public GitHub repo for judgement and testing.
+
+---
+
+## File tree
+
+```
+DeenAi/
+├─ README.md
+├─ LICENSE
+├─ .gitignore
+├─ requirements.txt
+├─ Dockerfile
+├─ docker-compose.yml
+├─ app/
+│  ├─ __init__.py
+│  ├─ main.py                # FastAPI app
+│  ├─ model.py               # Model wrapper (gpt-oss)
+│  ├─ qa_pipeline.py         # QA logic, retrieval + generation
+│  ├─ sources/               # curated references (markdown / json)
+│  │   └─ references.json
+│  ├─ safety.py              # safety & moderation utilities
+│  └─ templates/
+│      └─ response_template.md
+├─ tests/
+│  └─ test_api.py
+└─ .github/
+   └─ workflows/
+       └─ ci.yml
+```
+
+---
+
+## README.md (summary shown in repo)
+
+```markdown
+# DeenAi
+
+**DeenAi** is an experimental, open-source scaffold for an AI assistant that helps users understand Islam, clear confusions about beliefs and faith, and point to authoritative sources.
+
+> **Model note:** This project is designed to use an open-source GPT-style model (referenced below as `gpt-oss`). You should select a responsibly-trained, permissively-licensed model (for testing: `gpt-oss` placeholder). The code shows how to plug in models from Hugging Face, Ollama, or local llama.cpp backends.
+
+## Goals
+- Provide clear, sourced answers to faith-related questions.
+- Always surface authoritative references (Quran, Hadith collections, classical scholars, and contemporary credible sources).
+- Provide transparency about uncertainty and encourage consultation with qualified scholars for fiqh/rulings.
+- Include content-moderation / safety checks to avoid harmful or misleading guidance.
+
+## Quick start (local)
+
+1. Create virtual environment and install requirements:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+2. Configure your model backend in `app/model.py` or environment variable `DEENAI_MODEL_BACKEND`.
+
+3. Run server (FastAPI):
+
+```bash
+uvicorn app.main:app --reload --port 8000
+```
+
+4. Open `http://localhost:8000/docs` to test the endpoints.
+
+## Safety & limitations
+- **Not a replacement for scholars:** DeenAi is a research / demo tool. For legal or religious rulings (fatwa), consult qualified scholars.
+- **Sourcing:** Answers should cite references when possible. The pipeline prioritizes curated sources and marks model-generated speculative text.
+- **Moderation:** The safety module reviews inputs and outputs for hate, extremism, or attempts to misuse religion for harm.
+
+## Running tests
+
+```bash
+pytest -q
+```
+
+## License
+MIT (see LICENSE)
+```
+```
+
+---
+
+## app/model.py
+
+```python
+# app/model.py
+"""
+Simple model wrapper that documents explicit use of an open-source GPT-style model (gpt-oss).
+This wrapper supports multiple backends (Hugging Face transformers, Ollama, or a local llama.cpp RPC).
+"""
+from typing import Optional
+import os
+
+MODEL_BACKEND = os.environ.get("DEENAI_MODEL_BACKEND", "huggingface")
+MODEL_NAME = os.environ.get("DEENAI_MODEL_NAME", "gpt-oss")  # placeholder: replace with chosen model
+
+# For Hugging Face usage (CPU/GPU) - example only
+try:
+    from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
+except Exception:
+    AutoTokenizer = None
+    AutoModelForCausalLM = None
+    pipeline = None
+
+class DeenModel:
+    def __init__(self, backend: Optional[str] = None):
+        self.backend = backend or MODEL_BACKEND
+        self.model_name = MODEL_NAME
+        self._init_backend()
+
+    def _init_backend(self):
+        if self.backend == "huggingface":
+            if pipeline is None:
+                raise RuntimeError("transformers not installed")
+            # NOTE: 'gpt-oss' is a placeholder — pick a real HF repo id for production
+            self.pipe = pipeline("text-generation", model=self.model_name)
+        elif self.backend == "ollama":
+            # Example: call Ollama HTTP API (user must run Ollama locally)
+            import requests
+            self.ollama_url = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+        elif self.backend == "llama_cpp":
+            # Connect to a llama.cpp RPC or local binding
+            from llama_cpp import Llama
+            self.llm = Llama(model_path=os.environ.get("LLAMA_CPP_MODEL_PATH"))
+        else:
+            raise ValueError("unsupported model backend")
+
+    def generate(self, prompt: str, max_tokens: int = 256):
+        if self.backend == "huggingface":
+            out = self.pipe(prompt, max_new_tokens=max_tokens, do_sample=False)
+            return out[0]["generated_text"]
+        elif self.backend == "ollama":
+            import requests
+            res = requests.post(f"{self.ollama_url}/api/generate", json={"model": self.model_name, "prompt": prompt})
+            res.raise_for_status()
+            return res.json()["output"]
+        elif self.backend == "llama_cpp":
+            return self.llm(prompt=prompt, max_tokens=max_tokens)["choices"][0]["text"]
+```
+
+---
+
+## app/main.py
+
+```python
+# app/main.py
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from app.model import DeenModel
+from app.qa_pipeline import answer_question
+
+app = FastAPI(title="DeenAi API")
+model = DeenModel()
+
+class Question(BaseModel):
+    question: str
+    ask_for_fiqh: bool = False
+
+@app.post("/ask")
+async def ask(q: Question):
+    # Basic safety check
+    if len(q.question.strip()) == 0:
+        raise HTTPException(status_code=400, detail="empty question")
+
+    # QA pipeline: retrieval + generation + sourcing + safety
+    response = answer_question(model, q.question, ask_for_fiqh=q.ask_for_fiqh)
+    return response
+```
+
+---
+
+## app/qa_pipeline.py
+
+```python
+# app/qa_pipeline.py
+from typing import Dict
+from app.safety import moderate_input, moderate_output
+
+def answer_question(model, question: str, ask_for_fiqh: bool = False) -> Dict:
+    # 1) moderate input
+    input_ok, reason = moderate_input(question)
+    if not input_ok:
+        return {"error": "input rejected", "reason": reason}
+
+    # 2) retrieve top curated sources (simple static example)
+    # In production: use vector DB (FAISS, Milvus) and chunked sources
+    with open("app/sources/references.json", "r", encoding="utf-8") as f:
+        import json
+        refs = json.load(f)
+    top_refs = refs.get("top", [])[:3]
+
+    # 3) build prompt that instructs the model to cite sources and be honest about uncertainty
+    prompt = (
+        "You are DeenAi, a careful assistant. Use only the following sources when possible:\n"
+        + "\n".join([f"- {r['title']}: {r['url']}" for r in top_refs])
+        + "\n\nQuestion: " + question
+        + "\n\nAnswer with short, clear points. Cite sources inline and mark uncertainties. If the question is a fiqh/legally binding ruling, clearly state you're not a mufti and advise consulting a qualified scholar."
+    )
+
+    # 4) generate
+    output = model.generate(prompt)
+
+    # 5) moderate output
+    ok, out_reason = moderate_output(output)
+    if not ok:
+        return {"error": "output rejected", "reason": out_reason}
+
+    return {"answer": output, "sources": top_refs}
+```
+
+---
+
+## app/safety.py
+
+```python
+# app/safety.py
+import re
+
+PROHIBITED = [
+    # example patterns: calls for violence, hate, or explicit extremist content
+    r"kill", r"bomb", r"terror",
+]
+
+def moderate_input(text: str):
+    t = text.lower()
+    for p in PROHIBITED:
+        if re.search(p, t):
+            return False, "prohibited request"
+    return True, None
+
+
+def moderate_output(text: str):
+    # Very simple output moderation placeholder. Replace with production moderation.
+    t = text.lower()
+    for p in PROHIBITED:
+        if re.search(p, t):
+            return False, "model produced prohibited content"
+    return True, None
+```
+
+---
+
+## app/sources/references.json (example)
+
+```json
+{
+  "top": [
+    {"title": "Qur'an — translation (example)", "url": "https://example.org/quran"},
+    {"title": "Sahih al-Bukhari (selected hadith)", "url": "https://example.org/bukhari"},
+    {"title": "Explanation by reputable scholar (example)", "url": "https://example.org/scholar"}
+  ]
+}
+```
+
+---
+
+## tests/test_api.py
+
+```python
+# tests/test_api.py
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+def test_empty_question():
+    r = client.post("/ask", json={"question": ""})
+    assert r.status_code == 400
+
+# Note: add more integration tests that mock the model.generate method for deterministic checks
+```
+
+---
+
+## .github/workflows/ci.yml
+
+```yaml
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run tests
+        run: pytest -q
+```
+
+---
+
+## requirements.txt
+
+```
+fastapi
+uvicorn
+pydantic
+transformers
+torch
+pytest
+requests
+llama-cpp-python
+```
+
+---
+
+## LICENSE
+
+```text
+MIT License
+
+Copyright (c) 2025 DeenAi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction...
+```
+
+---
+
+## Notes & next steps (inside repo)
+- Replace `gpt-oss` placeholder with the actual chosen open-source model id (Hugging Face repo id, Ollama model name, or local file path for llama.cpp).
+- Improve retrieval: add vector DB, chunked Quran/Hadith corpora, and citation alignment.
+- Add a human-in-the-loop review process for sensitive outputs and an appeals/reporting mechanism.
+- Add localization (Arabic, English, other languages) and respectful tone handling.
+- Add rate limiting, API keys, and authentication for public deployment.
+
+
+---
+
+_End of repository scaffold. Use this to create a public GitHub repo for testing and judging._
